@@ -16,10 +16,9 @@ OSS Scout 希望记住开发者排除一个候选的原因。用户同意跟进�
 
 | 目标 | 入口 |
 |---|---|
-| 看功能和验收场景 | [产品需求文档](docs/PRD.md) |
+| 了解产品功能 | [产品需求文档](docs/PRD.md) |
 | 接手开发 | [AGENTS.md](AGENTS.md) · [技术架构与试用步骤](docs/ARCHITECTURE.md) |
 | 体验一次主动提醒 | 下载仓库后用浏览器打开 [prototype/index.html](prototype/index.html)，可追问依据、停止与恢复跟进。页面使用模拟数据，刷新后重置 |
 | 试用领域技能 | [成熟实践调研](skills/compare-practices/SKILL.md) · [组件选型](skills/select-component/SKILL.md) |
-| 记录实际结果 | [验收记录模板](docs/ACCEPTANCE.md) |
 
 计划采用 [HKUDS/nanobot](https://github.com/HKUDS/nanobot) 的官方包与 WebUI。上游代码和模型凭据均不随仓库分发。本仓库使用 [MIT 许可](LICENSE)。
