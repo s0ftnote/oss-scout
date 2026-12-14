@@ -82,6 +82,20 @@ class ScoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(check(required, dict(candidate, evidence=[row | {k: ""}])))
         self.assertTrue(check(required, dict(candidate, evidence=[row, row])))
 
+    def test_deployment_needs_more_than_test_imports(self):
+        candidate = numpy()
+        row = candidate["evidence"][0]
+        row.update(condition="部署", status="满足", kind="源码", location="Python imports")
+        row["url"] = "https://github.com/numpy/numpy/blob/v1.25.2/tests/test_feature.py"
+        self.assertIn("待验证", check({"部署": "Python 服务"}, candidate)["部署"])
+        row["condition"] = "功能"
+        self.assertFalse(check({"功能": "业务规则"}, candidate))
+
+    def test_watch_does_not_restore_removed_constraints(self):
+        case = self.call("select", goal="数组计算", candidates=[numpy()], task={"运行": "Python 3.12"})
+        self.assertEqual(case["task"], {})
+        self.assertEqual(case["required"], {"运行": "Python 3.12"})
+
     async def test_scope(self):
         self.call("interest", changes={"语言": "Python"})
         case = self.call("select", goal="试用", candidates=[numpy()], temporary={"离线": "是"})

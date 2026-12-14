@@ -66,6 +66,10 @@ def check(required, candidate):
             or row.get("kind") not in {"文档", "源码", "实测"}
         ):
             blocked[condition] = "待验证：缺少同版出处、证据类型或定位"
+        elif "部署" in condition and row["kind"] == "源码" and any(
+            part in {"tests", "test", "spec", "__tests__"} for part in url.path.casefold().split("/")
+        ):
+            blocked[condition] = "待验证：测试源码不足以判断部署栈，请核对同版部署文档、服务清单和依赖"
         elif row.get("status") != "满足":
             status = "不满足" if row.get("status") == "不满足" else "待验证"
             blocked[condition] = status + "：" + row["location"]
@@ -75,6 +79,8 @@ def check(required, candidate):
 def selection(root, session, project, goal, candidates, task, temporary):
     if not goal.strip() or not project["active"]:
         raise ValueError("需要有效项目和本次目标")
+    # A copied project constraint must not reappear in a watch after the user deletes it.
+    task = {k: v for k, v in task.items() if k not in project["required"]}
     required = task | project["required"] | temporary
     if not required or any(not k.strip() or not v.strip() for k, v in required.items()):
         raise ValueError("至少列出一项清晰的必要条件，例如目标功能")
