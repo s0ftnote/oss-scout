@@ -6,14 +6,16 @@ from zoneinfo import ZoneInfo
 from croniter import croniter
 from nanobot.cron.types import CronSchedule
 
+from . import learning
 from .data import now, read, save
-from .records import project, records
+from .discovery import discover
+from .records import patch, project, records
 from .stars import rank
 
 PROMPT = "请调用 scout(action=digest)，原样发送返回的本周跟踪仓库增长榜正文，保留期号和顺序。"
 
 
-def weekly(cron, ctx, action, expr=None, tz=None, topic=None):
+def weekly(root, cron, ctx, action, expr=None, tz=None, topic=None, query=None):
     jobs = cron.list_bound_cron_jobs_for_session(ctx.session_key)
     job = next((j for j in jobs if j.payload.message == PROMPT), None)
     if action == "subscribe":
@@ -23,7 +25,9 @@ def weekly(cron, ctx, action, expr=None, tz=None, topic=None):
         if len(expr.split()) != 5 or not croniter.is_valid(expr):
             raise ValueError("请提供五段 cron 表达式和 IANA 时区")
         schedule = CronSchedule(kind="cron", expr=expr, tz=tz)
-        name = "增长榜 · " + topic if topic else (job.name if job else "增长榜")
+        name = job.name if job else "增长榜"
+        if topic is not None:
+            name = "增长榜 · " + topic if topic else "增长榜"
         if job:
             job = cron.update_job(job.id, schedule=schedule, name=name)
         else:
@@ -38,14 +42,17 @@ def weekly(cron, ctx, action, expr=None, tz=None, topic=None):
             )
     if not job:
         raise ValueError("此话题未订阅周榜")
-    if action != "status":
+    if action in {"pause", "resume"}:
         job = cron.enable_job(job.id, action != "pause")
+    if action == "subscribe" and query is not None:
+        patch(root / "discovery.json", {job.id: query.strip()})
     return {
         "id": job.id,
         "name": job.name,
         "enabled": job.enabled,
         "tz": job.schedule.tz,
         "expr": job.schedule.expr,
+        "query": read(root / "discovery.json", {}).get(job.id),
         "next_ms": job.state.next_run_at_ms,
     }
 
@@ -78,6 +85,21 @@ def body(issue):
         lines.extend(
             f"- [{name}](https://github.com/{name}) · {reason}" for name, reason in issue["related"]
         )
+    if search := issue.get("discovery"):
+        lines.append(f"**池外学习项目 · {search['query']}**（不参与排名）")
+        for item in search["items"]:
+            reason = f" · 符合兴趣「{item['interest']}」" if item["interest"] else ""
+            if days := item.get("inferred_days"):
+                reason = f" · 近 30 天有 {days} 天问过「{item['interest']}」"
+            description = " ".join(item["description"].split())[:140].replace("`", "ʼ")
+            lines.append(
+                f"- **{item['repo']}**{reason} · 仓库简介 `{description}`"
+                f" · [从 README 的入门示例读起]({item['url']})"
+            )
+        if search.get("notice"):
+            lines.append(search["notice"])
+        elif not search["items"]:
+            lines.append("本期没有核实到新的学习入口。")
     return "\n\n".join(lines)
 
 
@@ -105,21 +127,34 @@ def freeze(root, job, when):
         interests += list(proj["required"].values())
     if " · " in job.name:
         interests.append(job.name.split(" · ", 1)[1])
-    previous = {
-        name for d in records(root, "digests") if d["session"] == session for name, _ in d["related"]
-    }
+    query = read(root / "discovery.json", {}).get(job.id)
+    page = 1
+    previous = set()
+    for d in records(root, "digests"):
+        if d["session"] == session:
+            previous.update(name for name, _ in d["related"])
+            search = d.get("discovery", {})
+            previous.update(r["repo"] for r in search.get("items", []))
+            if d["id"].startswith(job.id + "-") and search.get("query") == query:
+                page = search.get("next_page", page)
     avoid = read(root / "avoid.json", {}).values()
+    recent = learning.status(root)["recent"]
     related = []
+    inferred = []
     for r in read(available[-1]).values() if available else []:
         if not r["ok"] or r["archived"] or r["name"] in previous:
             continue
-        haystack = (r["name"] + " " + r["guide"]).casefold()
-        if any(term.casefold() in haystack for term in avoid):
+        haystack = r["name"] + " " + r["guide"]
+        if any(learning.mentions(haystack, term) for term in avoid):
             continue
-        match = next((s for s in interests if s.casefold() in haystack), None)
-        if match:
+        match, days = learning.match(haystack, interests, recent)
+        if days:
+            inferred.append([r["name"], f"近 30 天有 {days} 天问过「{match}」· {r['guide']}"])
+        elif match:
             related.append([r["name"], f"符合「{match}」· {r['guide']}"])
-    issue.update(id=ident, session=session, related=related[:3], state="待核对")
+    issue.update(id=ident, session=session, related=(related + inferred)[:3], state="待核对")
+    if query:
+        issue["discovery"] = discover(root, query, previous, page)
     issue["body"] = body(issue)
     return save(path, issue)
 
@@ -162,5 +197,4 @@ def reconcile(root, cron, sessions, startup=False):
                 continue
             if any(ident in str(m.get("content")) for m in session.messages):
                 continue
-            freeze(root, job, when)
-            yield job.id
+            yield job, when

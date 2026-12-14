@@ -8,16 +8,22 @@ from urllib.request import urlopen
 
 from .data import github, now, read, repo_name, save
 
+SEARCH_PAGE_SIZE = 6
 
-def lookup(action, repo="", query="", ref="", path="", start=1):
+
+def lookup(action, repo="", query="", ref="", path="", start=1, *, page=1, readme=False):
     if action == "search":
         if not query:
             raise ValueError("需要简短搜索词")
-        result = github("search/repositories", q=query + " is:public", per_page=6)
+        result = github(
+            "search/repositories", q=query + " is:public", per_page=SEARCH_PAGE_SIZE, page=page
+        )
         return [
             {
                 "repo": item["full_name"],
                 "description": item["description"],
+                "topics": item.get("topics", []),
+                "branch": item["default_branch"],
                 "url": item["html_url"],
                 "archived": item["archived"],
             }
@@ -76,7 +82,9 @@ def lookup(action, repo="", query="", ref="", path="", start=1):
         "commit": sha,
         "url": f"https://github.com/{repo}/blob/{sha}/{encoded}#L{start}",
         "lines": len(lines),
-        "text": "\n".join(lines[start - 1 : start + 119])[:10000],
+        "text": "\n".join(lines)[:60000]
+        if readme
+        else "\n".join(lines[start - 1 : start + 119])[:10000],
     }
 
 

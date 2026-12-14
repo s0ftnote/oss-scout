@@ -12,14 +12,12 @@ from packaging.version import InvalidVersion, Version
 
 from .data import now, read, save
 from .public import lookup
-from .records import check, key, records
+from .records import check, key, project, records
 
 
-def follow(root, ctx, case_id, repo, package=None):
-    case = next(
-        c for c in records(root, "cases") if c["id"] == case_id and c["session"] == ctx.session_key
-    )
-    matches = [c for c in case["candidates"] if c["repo"] == repo]
+def follow(root, ctx, case, repo, package=None, *, active):
+    case_id = case["id"]
+    matches = [c for c in case["candidates"] if c["repo"].casefold() == repo.casefold()]
     if len(matches) != 1:
         raise ValueError("需要唯一的仓库版本，请先单独核验")
     candidate = matches[0]
@@ -35,12 +33,19 @@ def follow(root, ctx, case_id, repo, package=None):
         raise ValueError("仅本轮的限制不能自动转为长期跟进，请先确认项目条件")
     if package and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", package):
         raise ValueError("无效 PyPI 包名")
-    ident = key(ctx.session_key + case["project"] + repo)
+    # Keep existing IDs and delivery targets, including pre-upgrade session-based IDs.
+    old = next((w for w in active if w["original"]["repo"].casefold() == repo.casefold()), None)
+    ident = old["id"] if old else key(json.dumps([case["project"], repo.casefold()]))
     path = root / "watches" / f"{ident}.json"
-    old = read(path, {})
-    if old.get("active") and old["case"] == case_id:
-        return old
+    old = old or read(path, {})
     if old.get("active"):
+        if old["case"] == case_id:
+            _, target_project = project(root, old["session"])
+            if target_project["name"] != case["project"]:
+                raise ValueError("原话题已切换项目，请重新绑定或取消后重建跟进")
+            return old
+        if old["session"] != ctx.session_key:
+            raise ValueError("其他话题已跟进此仓库的另一条选型，请先确认是否取消原跟进")
         cancel(root, old)
     trigger = LocalTriggerStore(root).create(
         name="版本跟进 · " + repo,
@@ -166,13 +171,15 @@ async def evaluate(root, watch, release, provider_loader=None):
     if not required:
         return
     version = release["version"]
-    if watch["sent"] and not watch.get("recheck"):
+    if settled(watch):
         return
     signature = key(json.dumps([watch["id"], version, required, original["blocked"]], sort_keys=True))
-    if signature in watch["sent"]:
-        return
     evidence_key = key(json.dumps(release, sort_keys=True))
-    if watch.get("checked") == signature and watch.get("source") == evidence_key:
+    if (
+        not watch.get("recheck")
+        and watch.get("checked") == signature
+        and watch.get("source") == evidence_key
+    ):
         return
     try:
         current, previous = Version(version), Version(original["version"])
@@ -189,10 +196,12 @@ async def evaluate(root, watch, release, provider_loader=None):
     path = root / "watches" / f"{watch['id']}.json"
     if read(path) != watch or read(project_path) != project:
         return
+    # Reassessing an unchanged release is not a new release event.
+    unchanged = same or (watch.get("recheck") and version == watch.get("latest", {}).get("version"))
     watch.update(blocked=blocked, latest=candidate, recheck=False)
     if blocked:
         watch.update(checked=signature, source=evidence_key)
-    if not blocked:
+    if not blocked and not unchanged and signature not in watch["sent"]:
         store = LocalTriggerStore(root)
         target = store.get(watch["trigger"])
         if not target or not target.enabled or target.session_key != watch["session"]:
@@ -218,6 +227,11 @@ async def evaluate(root, watch, release, provider_loader=None):
     save(path, watch)
 
 
+def settled(watch):
+    # Historical delivery records remain valid even when new requirements block again.
+    return watch.get("blocked") == {} and not watch.get("recheck")
+
+
 async def poll(root, sessions, loader):
     for watch in records(root, "watches"):
         if not watch["active"]:
@@ -235,18 +249,31 @@ async def poll(root, sessions, loader):
                 save(path, watch)
         if watch.get("last") and now() - datetime.fromisoformat(watch["last"]) < timedelta(hours=6):
             continue
-        target = LocalTriggerStore(root).get(watch["trigger"])
-        if not target or not target.enabled or target.session_key != watch["session"]:
-            continue
-        watch["last"] = now().isoformat()
-        watch.pop("error", None)
-        save(path, watch)
-        try:
-            if watch["sent"] and not watch.get("recheck"):
-                continue
-            release = await asyncio.to_thread(latest, watch)
-            await evaluate(root, watch, release, loader)
-        except Exception as exc:  # noqa: BLE001 - one failed provider must not block other watches
-            if read(path) == watch:
-                watch["error"] = "待验证 · " + type(exc).__name__
-                save(path, watch)
+        await check_release(root, watch, loader)
+
+
+async def check_release(root, watch, loader):
+    if settled(watch):
+        return "当前条件已满足，无需再次提醒"
+    target = LocalTriggerStore(root).get(watch["trigger"])
+    if not target or not target.enabled or target.session_key != watch["session"]:
+        return "原投递目标不可用"
+    _, proj = project(root, watch["session"])
+    if proj["name"] != watch["project"]:
+        return "原话题已切换项目，请重新绑定或取消后重建跟进"
+    required = watch["task"] | proj["required"]
+    if not set(watch["original"]["blocked"]).intersection(required):
+        return "原阻塞条件已移除"
+    path = root / "watches" / f"{watch['id']}.json"
+    watch["last"] = now().isoformat()
+    watch.pop("error", None)
+    save(path, watch)
+    try:
+        release = await asyncio.to_thread(latest, watch)
+        await evaluate(root, watch, release, loader)
+    except Exception as exc:  # noqa: BLE001 - one failed provider must not block other watches.
+        if read(path) == watch:
+            watch["error"] = "待验证 · " + type(exc).__name__
+            save(path, watch)
+        return "版本检查失败"
+    return "已检查 " + release["version"]

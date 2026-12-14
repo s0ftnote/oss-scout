@@ -10,11 +10,13 @@ from nanobot.agent.tools.base import Tool
 from nanobot.agent.tools.context import current_request_context
 from nanobot.agent.tools.cron import CronTool
 from nanobot.runtime_context import RuntimeContextBlock, wrap_runtime_context_lines
+from nanobot.session.keys import is_internal_session
 
-from . import digests, watches
+from . import digests, learning, watches
 from .data import now, read, repo_name, save
+from .discovery import discover
 from .public import cached
-from .records import patch, project, records, selection
+from .records import patch, preference, project, records, selection
 from .stars import sample
 
 STRING = {"type": "string"}
@@ -46,6 +48,8 @@ class WorkspaceTool(Tool):
     async def execute(self, action, **args):
         try:
             result = await self.run(action, **args)
+            if action == "digest":
+                return result
             return json.dumps(result, ensure_ascii=False)
         except (OSError, ValueError, TypeError, LookupError, AttributeError, RuntimeError) as exc:
             return self.error(f"无法完成 {action}，请核对输入和当前话题：{exc}")
@@ -89,14 +93,24 @@ class Scout(WorkspaceTool):
     name = "scout"
     description = (
         "context 查看本话题项目/偏好/记录/订阅。bind 关联 project。require、interest、avoid "
-        "用 changes 键值修改项目硬条件、长期兴趣或少推主题，空值删除。select 保存 goal、task、"
-        "temporary、candidates 并核验。case 按 id 查。watch 跟进 id 对应选型的 repo，"
+        "用 changes 键值修改项目硬条件、长期兴趣或少推主题，空值删除。"
+        "observe 记录用户本轮主动想学习的技术主题 topic 原词，排除项目限制与临时任务。"
+        "forget_topic 清除指定 topic 的推断。learning 用 enabled 控制兴趣推断，关闭时清空推断。"
+        "select 保存 goal、task、"
+        "temporary、candidates 并核验。具体 Skill 用 select_skill，需功能、技能入口、环境、依赖、权限证据。"
+        "case 按 id 查。watch 跟进 id 对应选型的 repo，"
         "可指定已核实的 PyPI package。cancel 按跟进 id 取消。archive 归档项目。ask 约一次提问(at 含时区的 ISO 时间, question)。"
-        "subscribe 订阅或修改周榜(expr,tz,topic)，pause/resume 开关周榜，"
+        "subscribe 订阅或修改周榜(expr,tz,topic 本地匹配)。仅经用户明确同意才加 query "
+        "按公开关键词定期探索 GitHub，空字符串取消探索。discover 用 query 只查一次池外学习项目。"
+        "pause/resume 开关周榜，"
         "digest 定时生成，history 查询旧榜(id 可选)，pool 增加 repo 和 guide 学习入口。"
+        "用户明确要求立即检查已跟进的版本时用 check_watch 和跟进 id。仅收到“调试心跳”时用 heartbeat。"
     )
     parameters = schema(
-        "context bind require interest avoid select case watch cancel archive ask subscribe pause resume digest history pool",
+        "context bind require interest avoid select select_skill case watch cancel archive ask subscribe pause resume "
+        "digest history pool check_watch heartbeat discover observe forget_topic learning",
+        enabled={"type": "boolean"},
+        query=STRING,
         at=STRING,
         question=STRING,
         project=STRING,
@@ -134,7 +148,7 @@ class Scout(WorkspaceTool):
         return self.current_project
 
     async def current_project(self, request):
-        if not request.session_key:
+        if not request.session_key or is_internal_session(request.session_key):
             return None
         _, proj = project(self.root, request.session_key)
         payload = {
@@ -143,6 +157,7 @@ class Scout(WorkspaceTool):
             "required": proj["required"] if proj["active"] else {},
             "interests": read(self.root / "interests.json", {}),
             "avoid": read(self.root / "avoid.json", {}),
+            "learning": learning.status(self.root),
         }
         data = json.dumps(payload, ensure_ascii=False).replace("[", r"\u005b").replace("]", r"\u005d")
         return RuntimeContextBlock(
@@ -157,10 +172,12 @@ class Scout(WorkspaceTool):
         next_sample = now()
         while cron.status()["enabled"]:
             try:
-                for job_id in digests.reconcile(self.root, cron, self.ctx.sessions, startup):
-                    await cron.run_job(job_id)
+                for job, when in digests.reconcile(self.root, cron, self.ctx.sessions, startup):
+                    await asyncio.to_thread(digests.freeze, self.root, job, when)
+                    await cron.run_job(job.id)
                 startup = False
                 if now() >= next_sample:
+                    learning.load(self.root, prune=True)
                     rows = await asyncio.to_thread(sample, self.root)
                     next_sample = datetime.combine(
                         now().date() + timedelta(days=1), datetime.min.time(), UTC
@@ -176,6 +193,58 @@ class Scout(WorkspaceTool):
         request = current_request_context()
         if not request or not request.session_key or not request.chat_id:
             raise ValueError("请从目标话题发起")
+        if is_internal_session(request.session_key):
+            raise ValueError("系统维护不操作项目或订阅，请从目标话题发起")
+        if action == "observe":
+            _, proj = project(self.root, request.session_key)
+            return learning.observe(self.root, request, args["topic"], proj)
+        if action == "forget_topic":
+            learning.forget(self.root, [args["topic"].strip()])
+            return learning.status(self.root)
+        if action == "learning":
+            state = learning.load(self.root)
+            state["enabled"] = args["enabled"]
+            if not state["enabled"]:
+                state["topics"] = {}
+            save(self.root / "learning.json", state)
+            return learning.status(self.root)
+        if action == "discover":
+            return await asyncio.to_thread(discover, self.root, args["query"])
+        if action == "digest":
+            jobs = self.ctx.cron_service.list_bound_cron_jobs_for_session(request.session_key)
+            job = next((j for j in jobs if j.enabled and j.payload.message == digests.PROMPT), None)
+            if not job:
+                raise ValueError("此话题没有启用的周榜")
+            issue = await asyncio.to_thread(digests.freeze, self.root, job, now())
+            return issue["body"]
+        if action == "heartbeat":
+            if (request.original_user_text or "").strip() != "调试心跳":
+                raise ValueError("请明确发送“调试心跳”")
+            cron = self.ctx.cron_service
+            if not cron or not cron.on_job or not await cron.run_job("heartbeat"):
+                raise ValueError("心跳未启用，请检查网关配置")
+            job = cron.get_job("heartbeat")
+            return {"status": job.state.last_status, "error": job.state.last_error}
+        if action == "check_watch":
+            _, proj = project(self.root, request.session_key)
+            watch = next(
+                (
+                    w
+                    for w in records(self.root, "watches")
+                    if w["id"] == args["id"] and w["project"] == proj["name"] and w["active"]
+                ),
+                None,
+            )
+            if not proj["active"] or not watch:
+                raise ValueError("找不到当前项目的有效跟进")
+            if not self.ctx.sessions or not self.ctx.sessions.read_session_snapshot(
+                watch["session"]
+            ):
+                raise ValueError("原话题不可用")
+            status = await watches.check_release(
+                self.root, watch, self.ctx.provider_snapshot_loader
+            )
+            return {"status": status, "watch": read(self.root / "watches" / f"{watch['id']}.json")}
         if action == "ask":
             _, proj = project(self.root, request.session_key)
             if not proj["active"] or datetime.fromisoformat(args["at"]).tzinfo is None:
@@ -202,13 +271,15 @@ class Scout(WorkspaceTool):
             save(path, proj)
         active = [w for w in records(root, "watches") if w["project"] == proj["name"] and w["active"]]
         cases = [c for c in records(root, "cases") if c["project"] == proj["name"]]
-        interests = root / "interests.json"
         if action in {"context", "bind"}:
             jobs = cron.list_bound_cron_jobs_for_session(session) if cron else []
+            queries = read(root / "discovery.json", {})
             return {
                 "project": proj,
-                "interests": read(interests, {}),
+                "interests": read(root / "interests.json", {}),
                 "avoid": read(root / "avoid.json", {}),
+                "learning": learning.status(root),
+                "discovery": {j.id: queries[j.id] for j in jobs if j.id in queries},
                 "cases": [
                     (c["id"], c["goal"], c["at"]) for c in sorted(cases, key=lambda c: c["at"])[-6:]
                 ],
@@ -218,20 +289,21 @@ class Scout(WorkspaceTool):
                 ],
                 "jobs": [(j.id, j.name, j.enabled, j.schedule.expr, j.schedule.tz) for j in jobs],
             }
-        if action == "avoid":
-            return patch(root / "avoid.json", args["changes"])
-        if action == "interest":
-            return patch(interests, args["changes"])
+        if action in {"avoid", "interest"}:
+            return preference(root, action, args["changes"])
         if action == "case":
             return next(c for c in cases if c["id"] == args["id"])
         if action == "require":
             if not proj["active"]:
                 raise ValueError("项目已归档")
+            before = proj["required"].copy()
             for field, value in args["changes"].items():
                 if value:
                     proj["required"][field] = value
                 else:
                     proj["required"].pop(field, None)
+            if before == proj["required"]:
+                return {"project": proj, "recheck": []}
             proj["updated"] = now().isoformat()
             save(path, proj)
             for watch in active:
@@ -251,20 +323,30 @@ class Scout(WorkspaceTool):
             for job_id in questions:
                 cron.remove_job(job_id)
             return {"archived": proj["name"], "cancelled": [w["id"] for w in active] + questions}
-        if action == "select":
+        if action in {"select", "select_skill"}:
+            task = args.get("task", {})
+            if action == "select_skill":
+                task = {
+                    "功能": args["goal"],
+                    "技能入口": "具体提交下的 SKILL.md",
+                    "环境": "已核对运行环境",
+                    "依赖": "已核对外部依赖",
+                    "权限": "已核对所需权限",
+                } | task
             return selection(
                 root,
                 session,
                 proj,
                 args["goal"],
                 args["candidates"],
-                args.get("task", {}),
+                task,
                 args.get("temporary", {}),
             )
         if action == "watch":
-            if not proj["active"] or not any(c["id"] == args["id"] for c in cases):
+            case = next((c for c in cases if c["id"] == args["id"]), None)
+            if not proj["active"] or not case:
                 raise ValueError("需要当前活动项目的选型记录")
-            return watches.follow(root, ctx, args["id"], args["repo"], args.get("package"))
+            return watches.follow(root, ctx, case, args["repo"], args.get("package"), active=active)
         if action == "cancel":
             watch = next(w for w in active if w["id"] == args["id"])
             watches.cancel(root, watch)
@@ -273,13 +355,6 @@ class Scout(WorkspaceTool):
             return patch(root / "pool.json", {repo_name(args["repo"]): args["guide"]})
         if action == "history":
             return digests.history(root, session, args.get("id"))
-        if action == "digest":
-            job = next(
-                j
-                for j in cron.list_bound_cron_jobs_for_session(session)
-                if j.enabled and j.payload.message == digests.PROMPT
-            )
-            return digests.freeze(root, job, now())["body"]
         if action in {"subscribe", "pause", "resume"}:
             tz = args.get("tz")
             if not tz and not any(
@@ -287,5 +362,7 @@ class Scout(WorkspaceTool):
                 for j in cron.list_bound_cron_jobs_for_session(session)
             ):
                 tz = getattr(self.ctx, "timezone", "Asia/Shanghai")
-            return digests.weekly(cron, ctx, action, args.get("expr"), tz, args.get("topic"))
+            return digests.weekly(
+                root, cron, ctx, action, args.get("expr"), tz, args.get("topic"), args.get("query")
+            )
         raise ValueError("未知操作")

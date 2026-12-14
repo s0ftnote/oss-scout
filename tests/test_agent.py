@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 from nanobot.agent.loop import AgentLoop
@@ -18,6 +19,7 @@ from nanobot.prompt_assembly import build_context_builder
 from nanobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from nanobot.session.manager import SessionManager
 
+from scout import digests
 from scout.data import now
 from scout.setup import BASE
 
@@ -48,6 +50,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp) / "workspace"
             shutil.copytree(BASE / "skills", root / "skills")
+            shutil.copyfile(BASE / "assistant.md", root / "AGENTS.md")
             (root / ".oss-scout").touch()
             config = Config()
             config.agents.defaults.workspace = str(root)
@@ -96,6 +99,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("项目、组件与 Skill 选型", provider.prompts[2])
             self.assertIn("客服", result)
             self.assertIn("Python", result)
+            self.assertIn("从对话里学习", provider.prompts[0])
+            for offset, topic in enumerate(("A", "B")):
+                with patch("scout.learning.now", return_value=now() - timedelta(days=1 - offset)):
+                    result = await say(
+                        topic,
+                        "我想深入了解 Rust 的所有权",
+                        ("scout", {"action": "observe", "topic": "Rust"}),
+                        None,
+                    )
+                    self.assertEqual(json.loads(result)["inferred"], offset == 1)
             at = (now() + timedelta(seconds=3)).isoformat()
             await say(
                 "A",
@@ -107,14 +120,49 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             result = await say("B", "这里有什么要求？", ("scout", {"action": "context"}), None)
             self.assertIn("本话题有效条件", provider.prompts[-1])
             self.assertEqual(json.loads(result)["project"]["required"], {})
+            self.assertEqual(json.loads(result)["learning"]["recent"], {"Rust": 2})
             runner = asyncio.create_task(agent.run())
             try:
                 async with asyncio.timeout(18):
                     while cron.list_jobs():
                         await asyncio.sleep(0.2)
+                await say(
+                    "A",
+                    "周榜里额外搜索公开的 helpdesk 项目",
+                    ("scout", {"action": "subscribe", "query": "helpdesk"}),
+                    "已订阅周榜",
+                )
+                await say("B", "聊聊别的", "好")
+                job = cron.list_bound_cron_jobs_for_session("websocket:A")[0]
+                provider.calls = [("scout", {"action": "digest"}), None]
+                hit = {
+                    "repo": "demo/support",
+                    "branch": "main",
+                    "description": "Helpdesk",
+                    "topics": [],
+                    "archived": False,
+                }
+                doc = {
+                    "text": "# Helpdesk\n## Usage",
+                    "url": "https://github.com/demo/support/blob/" + "a" * 40 + "/README.md#L1",
+                }
+                with patch("scout.discovery.lookup", side_effect=[[hit], doc]):
+                    async with asyncio.timeout(15):
+                        await cron.run_job(job.id)
                 reopened = SessionManager(root, sessions_root=Path(tmp) / "sessions")
+                list(digests.reconcile(root, cron, reopened))
+                issue = digests.history(root, "websocket:A")
+                self.assertEqual(issue["state"], "已送达")
+                self.assertIn("demo/support", issue["body"])
                 for topic, count in [("A", 1), ("B", 0)]:
                     history = reopened.read_session_snapshot("websocket:" + topic).messages
+                    self.assertEqual(
+                        sum(
+                            m["role"] == "assistant" and m.get("content") == issue["body"]
+                            for m in history
+                        ),
+                        count,
+                    )
                     self.assertEqual(
                         sum(
                             m["role"] == "assistant" and m.get("content") == "是否继续查组件依赖？"

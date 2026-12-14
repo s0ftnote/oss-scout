@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "oss-scout"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["nanobot-ai==0.5.0", "croniter>=2", "python-dotenv>=1", "tzdata", "packaging", "loguru"]
+dependencies = ["nanobot-ai==0.5.0", "croniter>=2", "python-dotenv>=1", "tzdata", "packaging", "loguru", "markdown-it-py>=3"]
 
 [project.entry-points."nanobot.tools"]
 scout = "scout.tools:Scout"

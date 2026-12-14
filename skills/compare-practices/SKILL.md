@@ -18,7 +18,7 @@ description: "当用户想了解成熟开源项目如何处理某个业务问题
 
 将自己的设计建议与项目已实现的规则分开。用户要自己开发时到此结束。用户明确要挑现成方案时，沿用有效业务前提，按 select-component 重新核对环境与依赖。
 
-调用 scout 的 context 读取项目约束。没有 MCP 时用 public_github 的 search、release、file 获取固定提交链接，文件用 start 定位行号。使用用户指定的完整标签，保留 v 前缀。路径不确定或首次返回 404 时，用同一 ref 和空 path 列根目录，再按返回的目录进入，避免连续猜路径。两份同版本测试已直接回答问题时，立即整理结论和证据，不再为补充非必要细节继续检索。
+调用 scout 的 context 读取项目约束。只读 GitHub MCP 可用时用 search_repositories 加 is:public 找仓库，get_release_by_tag 或 get_latest_release 取版本，get_commit 固定提交，get_file_contents 读同一提交的测试与实现。没有 MCP 时用 public_github 的 search、release、file 获取固定提交链接，文件用 start 定位行号。使用用户指定的完整标签，保留 v 前缀。路径不确定或首次返回 404 时，用同一 ref 和空 path 列根目录，再按返回的目录进入，避免连续猜路径。两份同版本测试已直接回答问题时，立即整理结论和证据，不再为补充非必要细节继续检索。
 
 工单示例可从 Chatwoot 的 spec/models/message_spec.rb 与 django-helpdesk 的 tests/test_email_reopen.py 入手，逐版本复核状态和例外。不要把前者的 resolved 等同于后者的 closed。
 

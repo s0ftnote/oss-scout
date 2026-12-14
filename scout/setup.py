@@ -1,5 +1,6 @@
 """Prepare a private checkout-local nanobot instance."""
 
+import argparse
 import os
 from pathlib import Path
 from shutil import copyfile
@@ -14,7 +15,9 @@ ROOT = BASE / "workspace"
 CONFIG = HOME / "config.json"
 
 
-def prepare():
+def prepare(heartbeat=None, github_mcp=None):
+    if github_mcp and not os.getenv("SCOUT_GITHUB_TOKEN"):
+        raise ValueError("请先在启动网关的终端设置 SCOUT_GITHUB_TOKEN 环境变量")
     load_dotenv(BASE / ".env")
     ROOT.mkdir(exist_ok=True)
     (ROOT / ".oss-scout").touch()
@@ -29,9 +32,31 @@ def prepare():
     defaults.update(workspace=str(ROOT), botName="小屿", botIcon="🔎")
     defaults.setdefault("timezone", "Asia/Shanghai")
     defaults.setdefault("maxToolIterations", 32)
-    config.setdefault("gateway", {})["heartbeat"] = {"enabled": False}
+    # Fall back to nanobot's default and respect existing workspaces.
+    if heartbeat is not None:
+        config.setdefault("gateway", {}).setdefault("heartbeat", {})["enabled"] = heartbeat
     tools = config.setdefault("tools", {})
     tools.update(restrictToWorkspace=True, exec={"enable": False}, cliApps={"enable": False})
+    if github_mcp is not None:
+        servers = tools.setdefault("mcpServers", {})
+        if github_mcp:
+            servers["scout-github"] = {
+                "type": "streamableHttp",
+                "url": "https://api.githubcopilot.com/mcp/x/repos",
+                "headers": {
+                    "Authorization": "Bearer ${SCOUT_GITHUB_TOKEN}",
+                    "X-MCP-Readonly": "true",
+                },
+                "enabledTools": [
+                    "search_repositories",
+                    "get_file_contents",
+                    "get_commit",
+                    "get_latest_release",
+                    "get_release_by_tag",
+                ],
+            }
+        else:
+            servers.pop("scout-github", None)
     if model := os.getenv("SCOUT_MODEL"):
         base = os.getenv("SCOUT_BASE_URL")
         if not base:
@@ -47,6 +72,10 @@ def prepare():
         }
         defaults["modelPreset"] = "scout"
     save(CONFIG, config)
+    dream = ROOT / "prompts/dream.md"
+    if not dream.exists():
+        dream.parent.mkdir(exist_ok=True)
+        copyfile(BASE / "prompts/dream.md", dream)
     for src in [BASE / "assistant.md", *(BASE / "skills").glob("*/SKILL.md")]:
         dst = ROOT / ("AGENTS.md" if src.name == "assistant.md" else src.relative_to(BASE))
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -54,4 +83,7 @@ def prepare():
 
 
 if __name__ == "__main__":
-    prepare()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--heartbeat", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--github-mcp", action=argparse.BooleanOptionalAction)
+    prepare(**vars(parser.parse_args()))

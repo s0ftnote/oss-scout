@@ -1,9 +1,11 @@
 """Only the current topic chooses the project. Historical cases are immutable."""
 
+import re
 from hashlib import sha256
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from . import learning
 from .data import now, read, repo_name, save
 
 
@@ -32,6 +34,19 @@ def patch(path, changes):
         else:
             data.pop(field, None)
     return save(path, data)
+
+
+def preference(root, action, changes):
+    """An explicit change of mind supersedes the same topic in the other list."""
+    positive, negative = root / "interests.json", root / "avoid.json"
+    target, other = (positive, negative) if action == "interest" else (negative, positive)
+    added = {v.strip().casefold() for v in changes.values() if v.strip()}
+    remove = {k: "" for k, v in read(other, {}).items() if v.casefold() in added}
+    if remove:
+        patch(other, remove)
+    existing = read(target, {})
+    learning.forget(root, added | {existing[k] for k in changes if k in existing})
+    return patch(target, {k: v.strip() for k, v in changes.items()})
 
 
 def check(required, candidate):
@@ -66,6 +81,18 @@ def check(required, candidate):
             or row.get("kind") not in {"文档", "源码", "实测"}
         ):
             blocked[condition] = "待验证：缺少同版出处、证据类型或定位"
+        elif condition == "技能入口" and (
+            url.hostname != "github.com"
+            or not re.fullmatch(r"[a-f0-9]{40}", version)
+            or not url.path.endswith("/SKILL.md")
+        ):
+            blocked[condition] = "待验证：需要同一提交下具体 SKILL.md 的链接"
+        elif (
+            "技能入口" in required
+            and url.hostname == "github.com"
+            and not url.path.startswith(f"/{candidate['repo']}/blob/{version}/")
+        ):
+            blocked[condition] = "待验证：仓库证据需指向该 Skill 的同一提交"
         elif "部署" in condition and row["kind"] == "源码" and any(
             part in {"tests", "test", "spec", "__tests__"} for part in url.path.casefold().split("/")
         ):
@@ -99,5 +126,10 @@ def selection(root, session, project, goal, candidates, task, temporary):
     for candidate in candidates:
         candidate["blocked"] = check(required, candidate)
         if not candidate["blocked"] and len(case["passed"]) < 3:
-            case["passed"].append({"repo": candidate["repo"], "version": candidate["version"]})
+            passed = {"repo": candidate["repo"], "version": candidate["version"]}
+            if "技能入口" in required:
+                passed["skill"] = next(
+                    r["url"] for r in candidate["evidence"] if r["condition"] == "技能入口"
+                )
+            case["passed"].append(passed)
     return save(root / "cases" / f"{case['id']}.json", case)
