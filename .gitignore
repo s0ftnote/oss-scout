@@ -20,3 +20,5 @@ node_modules/
 *.log
 *.pem
 *.key
+/*.egg-info/
+/build/

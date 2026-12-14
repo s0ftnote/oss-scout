@@ -17,3 +17,26 @@ description: "当用户想复用开源项目、组件、库或具体 Agent Skill
 |---|---|---|---|---|
 
 如需后续复查，保留项目、候选、版本、阻塞条件与出处。仅在用户明确要求时建立跟进。检查任务是否已创建、话题是否正确，无法确认时告知用户当前状态。未经请求不要订阅新版本。
+
+## 核验和记账
+
+先用 scout 的 context 查看本话题的项目条件。项目要求用 require 存储，task 只写本次选型独有、后续仍须复核的要求，temporary 只写本轮例外。目标功能也要拆成可验证条件。候选按偏好排序后一次提交 scout。以下是输入格式，实际值必须查证。
+
+```json
+{
+  "action": "select",
+  "goal": "跟踪工单回复",
+  "task": {"功能": "邮件回复可重开已关闭工单"},
+  "candidates": [{
+    "repo": "django-helpdesk/django-helpdesk",
+    "version": "v2.6.2",
+    "evidence": [{
+      "condition": "功能", "status": "满足", "kind": "源码", "version": "v2.6.2",
+      "url": "https://github.com/django-helpdesk/django-helpdesk/blob/649be7b084f888042f79a6a744a279bfd342417a/tests/test_email_reopen.py#L49-L55",
+      "location": "test_should_reopen_closed_ticket_when_reply_received 断言状态变为 REOPENED"
+    }]
+  }]
+}
+```
+
+condition 对应有效条件的键，每项一行。kind 用文档、源码或实测。location 写具体位置与结论，冲突项合并为待验证。另有项目条件时一并核验。Skill 要有固定版本 SKILL.md 的路径、依赖与权限证据。仅可推荐返回的 passed，缺证据时补查并重新核验。未通过时解释 blocked。工具失败时不宣布核验通过。用户明确要求后才能用结果 id 创建跟进。
